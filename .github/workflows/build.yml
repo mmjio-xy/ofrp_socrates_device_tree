@@ -140,14 +140,15 @@ jobs:
       - name: Build recovery
         if: steps.check.outputs.should_build == 'true'
         timeout-minutes: 60
+        shell: bash {0}
         run: |
-          # Android build system expects 'python' not 'python3'
           sudo ln -sf /usr/bin/python3 /usr/bin/python
           cd ~/fox_12.1
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
           source build/envsetup.sh
-          lunch twrp_socrates-eng
+          lunch twrp_socrates-eng 2>&1
+          echo "LUNCH_EXIT_CODE=$?"
           mka recoveryimage -j$(nproc)
 
       # ---- 版本号和 Release 正文 ----
