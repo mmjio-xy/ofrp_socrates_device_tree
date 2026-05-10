@@ -3,8 +3,6 @@ name: Build OrangeFox Recovery
 on:
   push:
     branches: [main, master]
-  pull_request:
-    branches: [main, master]
   schedule:
     # 每月 15 日 01:00 UTC+8 → UTC 14 日 17:00
     - cron: '0 17 14 * *'
@@ -24,6 +22,8 @@ jobs:
     steps:
       - name: Checkout device tree
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # ---- 更新检查 ----
       - name: Restore last-build cache
@@ -37,25 +37,42 @@ jobs:
         id: check
         run: |
           mkdir -p /tmp/of_cache
-          LATEST=$(git ls-remote https://gitlab.com/OrangeFox/sync.git HEAD | cut -f1)
-          echo "latest=$LATEST" >> $GITHUB_OUTPUT
 
-          CACHED=$(cat /tmp/of_cache/last_commit 2>/dev/null || echo "")
-          echo "cached=$CACHED" >> $GITHUB_OUTPUT
+          # 获取 OrangeFox sync 仓库最新 commit
+          LATEST_OF=$(git ls-remote https://gitlab.com/OrangeFox/sync.git HEAD | cut -f1)
+          echo "latest_of=$LATEST_OF" >> $GITHUB_OUTPUT
 
+          # 获取本仓库本次 commit 和最近一次 commit message
+          CURRENT_SHA=$(git rev-parse HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          COMMIT_DATE=$(git log -1 --pretty=%ci)
+          echo "current_sha=$CURRENT_SHA" >> $GITHUB_OUTPUT
+          echo "commit_msg<<CMEOF" >> $GITHUB_OUTPUT
+          echo "$COMMIT_MSG" >> $GITHUB_OUTPUT
+          echo "CMEOF" >> $GITHUB_OUTPUT
+          echo "commit_date=$COMMIT_DATE" >> $GITHUB_OUTPUT
+
+          CACHED_OF=$(cat /tmp/of_cache/last_commit 2>/dev/null || echo "")
+          echo "cached_of=$CACHED_OF" >> $GITHUB_OUTPUT
+
+          # 决定是否构建
+          EVENT="${{ github.event_name }}"
           FORCE="${{ github.event.inputs.force || 'false' }}"
           SHOULD=false
           REASON=""
 
-          if [ "$FORCE" = "true" ]; then
+          if [ "$EVENT" = "push" ]; then
             SHOULD=true
-            REASON="强制构建"
-          elif [ -z "$CACHED" ]; then
+            REASON="仓库推送 (新提交)"
+          elif [ "$FORCE" = "true" ]; then
+            SHOULD=true
+            REASON="手动强制构建"
+          elif [ -z "$CACHED_OF" ]; then
             SHOULD=true
             REASON="首次构建"
-          elif [ "$LATEST" != "$CACHED" ]; then
+          elif [ "$LATEST_OF" != "$CACHED_OF" ]; then
             SHOULD=true
-            REASON="OrangeFox 有更新"
+            REASON="OrangeFox 上游有更新"
           else
             SHOULD=false
             REASON="无更新"
@@ -63,9 +80,13 @@ jobs:
 
           echo "should_build=$SHOULD" >> $GITHUB_OUTPUT
           echo "reason=$REASON" >> $GITHUB_OUTPUT
-          echo "--- 更新检查: $REASON ---"
-          echo "Cached: ${CACHED:-无}"
-          echo "Latest: $LATEST"
+
+          echo "--- 更新检查 ---"
+          echo "事件:    $EVENT"
+          echo "结果:    $REASON"
+          echo "OF 缓存: ${CACHED_OF:-无}"
+          echo "OF 最新: $LATEST_OF"
+          echo "仓库 SHA: $CURRENT_SHA"
 
       # ---- 构建 ----
       - name: Setup build environment
@@ -126,47 +147,85 @@ jobs:
           lunch twrp_socrates-eng
           mka recoveryimage -j$(nproc)
 
-      # ---- 产物 ----
-      - name: Set build version
+      # ---- 版本号和 Release 正文 ----
+      - name: Generate Release metadata
         if: steps.check.outputs.should_build == 'true'
-        id: version
+        id: release
         run: |
           BUILD_DATE=$(date +%y%m%d)
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          OF_VER="R12.0"
-          TAG="${OF_VER}-${BUILD_DATE}-${SHORT_SHA}"
+          SHORT_SHA=$(echo "${{ steps.check.outputs.current_sha }}" | cut -c1-7)
+          TAG="R12.0-${BUILD_DATE}-${SHORT_SHA}"
           echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "Build version: $TAG"
+
+          # OF 更新信息
+          CACHED="${{ steps.check.outputs.cached_of }}"
+          LATEST="${{ steps.check.outputs.latest_of }}"
+          if [ -n "$CACHED" ] && [ "$CACHED" != "$LATEST" ]; then
+            OF_CHANGES="OrangeFox 上游更新: \`${CACHED:0:7}\` → \`${LATEST:0:7}\`"
+          elif [ -z "$CACHED" ]; then
+            OF_CHANGES="OrangeFox 上游: \`${LATEST:0:7}\` (首次)"
+          else
+            OF_CHANGES="OrangeFox 上游: \`${LATEST:0:7}\` (无变化)"
+          fi
+
+          # 本仓库变更
+          COMMIT_MSG="${{ steps.check.outputs.commit_msg }}"
+          COMMIT_DATE="${{ steps.check.outputs.commit_date }}"
+
+          cat > /tmp/release_body.md << BODYEOF
+          ## OrangeFox Recovery for Redmi K60 Pro (socrates)
+
+          **版本**: \`$TAG\`
+          **触发**: ${{ steps.check.outputs.reason }}
+
+          ### 上游信息
+          $OF_CHANGES
+
+          ### 设备树变更
+          | 项 | 值 |
+          |---|---|
+          | Commit | [\`${SHORT_SHA}\`](https://github.com/\${{ github.repository }}/commit/\${{ steps.check.outputs.current_sha }}) |
+          | 日期 | $COMMIT_DATE |
+
+          \`\`\`
+          $COMMIT_MSG
+          \`\`\`
+
+          ### 特性
+          - 触觉反馈：直接 input force-feedback (qcom-hv-haptics)
+          - ADB 免认证 (ro.adb.secure=0)
+          - 完整驱动模块 (317 kernel modules)
+          - KernelSU / KernelSU Next / SukiSU
+
+          ### 文件
+          | 文件 | 用途 |
+          |------|------|
+          | \`.img\` | fastboot 镜像 (\`fastboot flash recovery_ab\`) |
+          | \`.zip\` | 卡刷包 (已有 TWRP/OF 中刷入) |
+          BODYEOF
+
+          echo "Release body:"
+          cat /tmp/release_body.md
 
       - name: Create Release
         if: steps.check.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: "OrangeFox ${{ steps.version.outputs.tag }} — socrates"
-          body: |
-            ## OrangeFox Recovery for Redmi K60 Pro (socrates)
-
-            **版本号**: `${{ steps.version.outputs.tag }}`
-            **OrangeFox 基版**: fox_12.1
-            **触发方式**: ${{ github.event_name }}
-            **更新原因**: ${{ steps.check.outputs.reason }}
-
-            ### 特性
-            - 触觉反馈：直接 input force-feedback（qcom-hv-haptics）
-            - ADB 免认证 (ro.adb.secure=0)
-            - 完整驱动模块 (317 kernel modules)
-            - KernelSU / KernelSU Next / SukiSU
-
-            ### 文件说明
-            - `.img` — fastboot 镜像 (`fastboot flash recovery_ab`)
-            - `.zip` — 卡刷包 (在已有 TWRP/OF 中刷入)
+          tag_name: ${{ steps.release.outputs.tag }}
+          name: "OrangeFox ${{ steps.release.outputs.tag }} — socrates"
+          body_path: /tmp/release_body.md
           files: |
             ~/fox_12.1/out/target/product/socrates/OrangeFox-*.zip
             ~/fox_12.1/out/target/product/socrates/OrangeFox-*.img
             ~/fox_12.1/out/target/product/socrates/recovery.img
 
       # ---- 更新缓存 ----
+      - name: Write cache
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          mkdir -p /tmp/of_cache
+          echo "${{ steps.check.outputs.latest_of }}" > /tmp/of_cache/last_commit
+
       - name: Save last-build cache
         if: steps.check.outputs.should_build == 'true'
         uses: actions/cache/save@v4
@@ -174,17 +233,10 @@ jobs:
           path: /tmp/of_cache
           key: ${{ env.CACHE_KEY }}
 
-      - name: Write cache content
-        if: steps.check.outputs.should_build == 'true'
-        run: |
-          mkdir -p /tmp/of_cache
-          echo "${{ steps.check.outputs.latest }}" > /tmp/of_cache/last_commit
-          echo "构建完成，commit ${{ steps.check.outputs.latest }} 已缓存"
-
       - name: Skip notification
         if: steps.check.outputs.should_build == 'false'
         run: |
-          echo "========================================"
-          echo "  构建已跳过 — OrangeFox 无更新"
-          echo "  当前 commit: ${{ steps.check.outputs.latest }}"
-          echo "========================================"
+          echo ""
+          echo "  构建已跳过 — OrangeFox 和仓库均无更新"
+          echo "  OF commit: ${{ steps.check.outputs.latest_of }}"
+          echo ""
