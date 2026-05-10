@@ -3,11 +3,13 @@ name: Build OrangeFox Recovery
 on:
   push:
     branches: [main, master]
+    tags:
+      - 'v*'
   pull_request:
     branches: [main, master]
   workflow_dispatch:
     inputs:
-      branch:
+      of_branch:
         description: 'OrangeFox branch (12.1 or 14.1)'
         required: true
         default: '12.1'
@@ -15,10 +17,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
 
     steps:
+      - name: Checkout device tree
+        uses: actions/checkout@v4
+
       - name: Setup build environment
         run: |
           sudo apt-get update
@@ -37,29 +40,28 @@ jobs:
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> $GITHUB_PATH
 
-      - name: Sync OrangeFox source (fox_12.1)
+      - name: Sync OrangeFox source
         run: |
           git config --global user.name "CI Builder"
           git config --global user.email "ci@builder.local"
+          OF_BRANCH="${{ github.event.inputs.of_branch || '12.1' }}"
           mkdir -p ~/OrangeFox_sync
           cd ~/OrangeFox_sync
           git clone https://gitlab.com/OrangeFox/sync.git
           cd sync
-          ./orangefox_sync.sh --branch 12.1 --path ~/fox_12.1
+          ./orangefox_sync.sh --branch ${OF_BRANCH} --path ~/fox_12.1
 
-      - name: Apply haptics fix
+      - name: Apply patches
         run: |
-          # Replace events.cpp with patched version
-          cp ${{ github.workspace }}/patches/events_modified.cpp \
+          cp patches/events_modified.cpp \
              ~/fox_12.1/bootable/recovery/minuitwrp/events.cpp
-          # Hide vibration settings entry
-          cp ${{ github.workspace }}/patches/settings_modified.xml \
+          cp patches/settings_modified.xml \
              ~/fox_12.1/bootable/recovery/gui/theme/portrait_hdpi/pages/settings.xml
 
       - name: Setup device tree
         run: |
           mkdir -p ~/fox_12.1/device/xiaomi/socrates
-          cp -r ${{ github.workspace }}/device/xiaomi/socrates/* \
+          cp -r device/xiaomi/socrates/* \
                 ~/fox_12.1/device/xiaomi/socrates/
 
       - name: Build recovery
@@ -71,10 +73,21 @@ jobs:
           lunch twrp_socrates-eng
           mka recoveryimage -j$(nproc)
 
-      - name: Upload artifacts
+      - name: Upload to Release (tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ~/fox_12.1/out/target/product/socrates/OrangeFox-*.zip
+            ~/fox_12.1/out/target/product/socrates/OrangeFox-*.img
+            ~/fox_12.1/out/target/product/socrates/recovery.img
+          generate_release_notes: true
+
+      - name: Upload to Artifact (branch push)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
-          name: OrangeFox-socrates
+          name: OrangeFox-socrates-${{ github.sha }}
           path: |
             ~/fox_12.1/out/target/product/socrates/OrangeFox-*.zip
             ~/fox_12.1/out/target/product/socrates/OrangeFox-*.img
