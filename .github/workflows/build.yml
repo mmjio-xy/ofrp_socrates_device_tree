@@ -97,6 +97,7 @@ jobs:
             git curl wget unzip zip rsync build-essential clang lld \
             gcc g++ make cmake python3 python3-pip bison flex \
             libncurses-dev libssl-dev libxml2-utils openjdk-11-jdk bc cpio \
+            python-is-python3 \
             gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses-dev \
             lib32z1-dev liblz4-tool xmlstarlet x11proto-core-dev \
             libgl1-mesa-dev pngcrush schedtool ca-certificates gnupg \
@@ -140,6 +141,8 @@ jobs:
         if: steps.check.outputs.should_build == 'true'
         timeout-minutes: 60
         run: |
+          # Android build system expects 'python' not 'python3'
+          sudo ln -sf /usr/bin/python3 /usr/bin/python
           cd ~/fox_12.1
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
