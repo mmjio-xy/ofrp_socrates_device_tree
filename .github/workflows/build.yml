@@ -3,37 +3,86 @@ name: Build OrangeFox Recovery
 on:
   push:
     branches: [main, master]
-    tags:
-      - 'v*'
   pull_request:
     branches: [main, master]
+  schedule:
+    # 每月 15 日 01:00 UTC+8 → UTC 14 日 17:00
+    - cron: '0 17 14 * *'
   workflow_dispatch:
     inputs:
-      of_branch:
-        description: 'OrangeFox branch (12.1 or 14.1)'
-        required: true
-        default: '12.1'
+      force:
+        description: '跳过更新检查，强制构建'
+        type: boolean
+        default: false
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      CACHE_KEY: of-last-sync-commit
 
     steps:
       - name: Checkout device tree
         uses: actions/checkout@v4
 
-      - name: Setup build environment
+      # ---- 更新检查 ----
+      - name: Restore last-build cache
+        id: restore-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/of_cache
+          key: ${{ env.CACHE_KEY }}
+
+      - name: Check OrangeFox upstream
+        id: check
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            git curl wget unzip zip rsync build-essential clang lld gcc g++ make cmake \
-            python3 python3-pip bison flex libncurses-dev libssl-dev libxml2-utils \
-            openjdk-11-jdk bc cpio gcc-multilib g++-multilib libc6-dev-i386 \
-            lib32ncurses-dev lib32z1-dev liblz4-tool libsdl1.2-dev libwxgtk3.0-gtk3-dev \
-            xmlstarlet x11proto-core-dev libgl1-mesa-dev pngcrush schedtool ca-certificates \
-            gnupg libreadline-dev libtinfo-dev libtool-bin texinfo pkg-config autoconf automake patch
+          mkdir -p /tmp/of_cache
+          LATEST=$(git ls-remote https://gitlab.com/OrangeFox/sync.git HEAD | cut -f1)
+          echo "latest=$LATEST" >> $GITHUB_OUTPUT
+
+          CACHED=$(cat /tmp/of_cache/last_commit 2>/dev/null || echo "")
+          echo "cached=$CACHED" >> $GITHUB_OUTPUT
+
+          FORCE="${{ github.event.inputs.force || 'false' }}"
+          SHOULD=false
+          REASON=""
+
+          if [ "$FORCE" = "true" ]; then
+            SHOULD=true
+            REASON="强制构建"
+          elif [ -z "$CACHED" ]; then
+            SHOULD=true
+            REASON="首次构建"
+          elif [ "$LATEST" != "$CACHED" ]; then
+            SHOULD=true
+            REASON="OrangeFox 有更新"
+          else
+            SHOULD=false
+            REASON="无更新"
+          fi
+
+          echo "should_build=$SHOULD" >> $GITHUB_OUTPUT
+          echo "reason=$REASON" >> $GITHUB_OUTPUT
+          echo "--- 更新检查: $REASON ---"
+          echo "Cached: ${CACHED:-无}"
+          echo "Latest: $LATEST"
+
+      # ---- 构建 ----
+      - name: Setup build environment
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            git curl wget unzip zip rsync build-essential clang lld \
+            gcc g++ make cmake python3 python3-pip bison flex \
+            libncurses-dev libssl-dev libxml2-utils openjdk-11-jdk bc cpio \
+            gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses-dev \
+            lib32z1-dev liblz4-tool xmlstarlet x11proto-core-dev \
+            libgl1-mesa-dev pngcrush schedtool ca-certificates gnupg \
+            libtool-bin texinfo pkg-config autoconf automake patch
 
       - name: Setup repo tool
+        if: steps.check.outputs.should_build == 'true'
         run: |
           mkdir -p ~/bin
           curl -sL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
@@ -41,17 +90,19 @@ jobs:
           echo "$HOME/bin" >> $GITHUB_PATH
 
       - name: Sync OrangeFox source
+        if: steps.check.outputs.should_build == 'true'
+        timeout-minutes: 120
         run: |
           git config --global user.name "CI Builder"
           git config --global user.email "ci@builder.local"
-          OF_BRANCH="${{ github.event.inputs.of_branch || '12.1' }}"
           mkdir -p ~/OrangeFox_sync
           cd ~/OrangeFox_sync
           git clone https://gitlab.com/OrangeFox/sync.git
           cd sync
-          ./orangefox_sync.sh --branch ${OF_BRANCH} --path ~/fox_12.1
+          ./orangefox_sync.sh --branch 12.1 --path ~/fox_12.1
 
       - name: Apply patches
+        if: steps.check.outputs.should_build == 'true'
         run: |
           cp patches/events_modified.cpp \
              ~/fox_12.1/bootable/recovery/minuitwrp/events.cpp
@@ -59,12 +110,14 @@ jobs:
              ~/fox_12.1/bootable/recovery/gui/theme/portrait_hdpi/pages/settings.xml
 
       - name: Setup device tree
+        if: steps.check.outputs.should_build == 'true'
         run: |
           mkdir -p ~/fox_12.1/device/xiaomi/socrates
-          cp -r device/xiaomi/socrates/* \
-                ~/fox_12.1/device/xiaomi/socrates/
+          cp -r device/xiaomi/socrates/* ~/fox_12.1/device/xiaomi/socrates/
 
       - name: Build recovery
+        if: steps.check.outputs.should_build == 'true'
+        timeout-minutes: 60
         run: |
           cd ~/fox_12.1
           export ALLOW_MISSING_DEPENDENCIES=true
@@ -73,22 +126,65 @@ jobs:
           lunch twrp_socrates-eng
           mka recoveryimage -j$(nproc)
 
-      - name: Upload to Release (tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+      # ---- 产物 ----
+      - name: Set build version
+        if: steps.check.outputs.should_build == 'true'
+        id: version
+        run: |
+          BUILD_DATE=$(date +%y%m%d)
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          OF_VER="R12.0"
+          TAG="${OF_VER}-${BUILD_DATE}-${SHORT_SHA}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "Build version: $TAG"
+
+      - name: Create Release
+        if: steps.check.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "OrangeFox ${{ steps.version.outputs.tag }} — socrates"
+          body: |
+            ## OrangeFox Recovery for Redmi K60 Pro (socrates)
+
+            **版本号**: `${{ steps.version.outputs.tag }}`
+            **OrangeFox 基版**: fox_12.1
+            **触发方式**: ${{ github.event_name }}
+            **更新原因**: ${{ steps.check.outputs.reason }}
+
+            ### 特性
+            - 触觉反馈：直接 input force-feedback（qcom-hv-haptics）
+            - ADB 免认证 (ro.adb.secure=0)
+            - 完整驱动模块 (317 kernel modules)
+            - KernelSU / KernelSU Next / SukiSU
+
+            ### 文件说明
+            - `.img` — fastboot 镜像 (`fastboot flash recovery_ab`)
+            - `.zip` — 卡刷包 (在已有 TWRP/OF 中刷入)
           files: |
             ~/fox_12.1/out/target/product/socrates/OrangeFox-*.zip
             ~/fox_12.1/out/target/product/socrates/OrangeFox-*.img
             ~/fox_12.1/out/target/product/socrates/recovery.img
-          generate_release_notes: true
 
-      - name: Upload to Artifact (branch push)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: actions/upload-artifact@v4
+      # ---- 更新缓存 ----
+      - name: Save last-build cache
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/cache/save@v4
         with:
-          name: OrangeFox-socrates-${{ github.sha }}
-          path: |
-            ~/fox_12.1/out/target/product/socrates/OrangeFox-*.zip
-            ~/fox_12.1/out/target/product/socrates/OrangeFox-*.img
-            ~/fox_12.1/out/target/product/socrates/recovery.img
+          path: /tmp/of_cache
+          key: ${{ env.CACHE_KEY }}
+
+      - name: Write cache content
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          mkdir -p /tmp/of_cache
+          echo "${{ steps.check.outputs.latest }}" > /tmp/of_cache/last_commit
+          echo "构建完成，commit ${{ steps.check.outputs.latest }} 已缓存"
+
+      - name: Skip notification
+        if: steps.check.outputs.should_build == 'false'
+        run: |
+          echo "========================================"
+          echo "  构建已跳过 — OrangeFox 无更新"
+          echo "  当前 commit: ${{ steps.check.outputs.latest }}"
+          echo "========================================"
