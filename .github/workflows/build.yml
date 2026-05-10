@@ -1,0 +1,81 @@
+name: Build OrangeFox Recovery
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'OrangeFox branch (12.1 or 14.1)'
+        required: true
+        default: '12.1'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+
+    steps:
+      - name: Setup build environment
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            git curl wget unzip zip rsync build-essential clang lld gcc g++ make cmake \
+            python3 python3-pip bison flex libncurses-dev libssl-dev libxml2-utils \
+            openjdk-11-jdk bc cpio gcc-multilib g++-multilib libc6-dev-i386 \
+            lib32ncurses-dev lib32z1-dev liblz4-tool libsdl1.2-dev libwxgtk3.0-gtk3-dev \
+            xmlstarlet x11proto-core-dev libgl1-mesa-dev pngcrush schedtool ca-certificates \
+            gnupg libreadline-dev libtinfo-dev libtool-bin texinfo pkg-config autoconf automake patch
+
+      - name: Setup repo tool
+        run: |
+          mkdir -p ~/bin
+          curl -sL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+
+      - name: Sync OrangeFox source (fox_12.1)
+        run: |
+          git config --global user.name "CI Builder"
+          git config --global user.email "ci@builder.local"
+          mkdir -p ~/OrangeFox_sync
+          cd ~/OrangeFox_sync
+          git clone https://gitlab.com/OrangeFox/sync.git
+          cd sync
+          ./orangefox_sync.sh --branch 12.1 --path ~/fox_12.1
+
+      - name: Apply haptics fix
+        run: |
+          # Replace events.cpp with patched version
+          cp ${{ github.workspace }}/patches/events_modified.cpp \
+             ~/fox_12.1/bootable/recovery/minuitwrp/events.cpp
+          # Hide vibration settings entry
+          cp ${{ github.workspace }}/patches/settings_modified.xml \
+             ~/fox_12.1/bootable/recovery/gui/theme/portrait_hdpi/pages/settings.xml
+
+      - name: Setup device tree
+        run: |
+          mkdir -p ~/fox_12.1/device/xiaomi/socrates
+          cp -r ${{ github.workspace }}/device/xiaomi/socrates/* \
+                ~/fox_12.1/device/xiaomi/socrates/
+
+      - name: Build recovery
+        run: |
+          cd ~/fox_12.1
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          source build/envsetup.sh
+          lunch twrp_socrates-eng
+          mka recoveryimage -j$(nproc)
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-socrates
+          path: |
+            ~/fox_12.1/out/target/product/socrates/OrangeFox-*.zip
+            ~/fox_12.1/out/target/product/socrates/OrangeFox-*.img
+            ~/fox_12.1/out/target/product/socrates/recovery.img
