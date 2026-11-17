@@ -1,5 +1,9 @@
 # 手动编译指南 / Manual Build Guide
 
+> **本机 WSL 环境已搭建完成**：源码位于 `/home/builduser/fox_12.1`，设备树与补丁已部署，
+> 一键脚本 `scripts/wsl_build.sh`，详细说明见 [BUILD_WSL.md](BUILD_WSL.md)。
+> 注意：本机 CPU 在编译负载下会出现 MCE 导致 WSL 内核 panic，见该文件第 5 节。
+
 ## 环境要求
 
 | 项目 | 最低要求 |
