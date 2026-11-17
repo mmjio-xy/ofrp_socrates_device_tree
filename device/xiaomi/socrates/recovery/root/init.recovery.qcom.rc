@@ -42,6 +42,9 @@ on fs
     mkdir /tmp/persist 0775 shell system
     mount none /tmp/persist /mnt/vendor/persist bind rec
     install_keyring
+    # Android 17 (AIDL KeyMint) 的加密 HAL：确保可执行权限
+    chmod 0755 /vendor/bin/hw/android.hardware.security.keymint-service-qti
+    chmod 0755 /vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti
 
 on init
     start boot-hal-1-2
@@ -70,8 +73,12 @@ on property:vendor.sys.listeners.registered=true
     start gatekeeper-1-0
     start vendor.keymint-qti
 
-# Override keystore2 to prevent crash loop in recovery
-service keystore2 /system/bin/true
-    class main
-    disabled
-    oneshot
+# 注意：这里绝对不能用 /system/bin/true 覆盖 keystore2。
+# TWRP 的 vold（Keymaster.cpp）会执行
+#   AServiceManager_waitForService("android.system.keystore2.IKeystoreService/default")
+# 这是无限阻塞的等待：keystore2 不存在时解密流程会永久卡在第一屏。
+# Android 17 的 vendor 使用 AIDL KeyMint V2，必须让真实的 keystore2 运行，
+# 由它去连接 /vendor/bin/hw/android.hardware.security.keymint-service-qti。
+# keymint 由 qseecomd 的 vendor.sys.listeners.registered 触发启动，
+# 在此之前 keystore2 可能重启几次，属正常现象。
+

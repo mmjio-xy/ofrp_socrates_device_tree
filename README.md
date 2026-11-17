@@ -12,6 +12,31 @@ OrangeFox Recovery (R12.0) device tree for Xiaomi Redmi K60 Pro, codename `socra
 - KernelSU / KernelSU Next / SukiSU support
 - App Manager, bash shell, GNU tools
 
+## Android 17 / AIDL KeyMint 兼容说明
+
+自 Android 13 起 vendor 逐步改用 AIDL KeyMint（`android.hardware.security.keymint`），
+Android 17 的 ROM 上已经没有 HIDL keymaster 4.x 服务。如果恢复环境里缺少 KeyMint 服务，
+TWRP 的 vold 会阻塞在：
+
+```
+AServiceManager_waitForService("android.system.keystore2.IKeystoreService/default")
+```
+
+表现为 **刷完恢复后卡在第一屏（splash），但 adb 正常、fastbootd 界面正常**。
+
+本设备树已包含运行 KeyMint 所需的文件：
+
+- `recovery/root/vendor/bin/hw/android.hardware.security.keymint-service-qti`
+- `recovery/root/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti`
+- `recovery/root/system/lib64/android.hardware.security.keymint-V2-ndk.so`
+- `recovery/root/system/lib64/android.hardware.security.secureclock-V1-ndk.so`
+- `recovery/root/system/lib64/android.hardware.security.sharedsecret-V1-ndk.so`
+- `recovery/root/vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml`
+
+并且 `init.recovery.qcom.rc` 里 **不能** 再用 `/system/bin/true` 覆盖 `keystore2`
+（旧写法 "Override keystore2 to prevent crash loop" 会让 `waitForService` 永久阻塞，
+正是卡第一屏的直接原因）。keystore2 在 keymint 就绪前可能重启几次，属正常现象。
+
 ## Quick Start (Local Build)
 
 ### 1. Sync OrangeFox source
